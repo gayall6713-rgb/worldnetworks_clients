@@ -282,6 +282,7 @@ code{background:#f1f3f5;padding:1px 5px;border-radius:4px;font-size:.85em}
           <div class="full"><label>메모 (거래 조건, 특이사항 등)</label><textarea data-f="memo"></textarea></div>
         </div>
         <div id="fHint"></div>
+        <details id="rawBox" style="display:none;font-size:.8rem;margin-bottom:6px"><summary style="cursor:pointer;color:#868e96">🔍 등록증에서 인식된 글자 보기 (잘못 읽힌 칸 확인용)</summary><textarea id="rawText" readonly style="width:100%;height:130px;font-size:.78rem;margin-top:4px"></textarea></details>
         <div class="hint" id="ntsInfo"></div>
       </div>
     </div>
@@ -428,6 +429,45 @@ async function pdfFirstPage(file) {
 const bzLab = w => w.split('').map(ch => ch.replace(/[()]/g, '\\$&')).join('\\s*');
 const LABELS = ['등록번호', '상호', '법인명', '대표자', '성명', '생년월일', '개업연월일', '법인등록번호', '사업장소재지', '본점소재지', '사업의종류', '업태', '종목', '발급사유', '공동사업자', '사업자단위', '전자세금계산서', '전자우편', '세무서장'];
 const LABEL_RE = new RegExp('^(' + LABELS.map(bzLab).join('|') + ')');
+/* 사업의 종류 (업태·종목) — 한 줄형, 머리글+아래 줄형, 업태/종목 줄 분리형, 글자 깨짐까지 처리 */
+const T_RE = /업\s*[태대테태]|엽\s*태/, I_RE = /[종중총좀]\s*[목묵못옥]/;
+const KIND_END = /발\s*급\s*사\s*유|공\s*동\s*사\s*업|사업자\s*단위|단\s*위\s*과\s*세|전\s*자\s*세\s*금|전\s*자\s*우\s*편|세\s*무\s*서\s*장|\d{4}\s*년\s*\d|발\s*급\s*일/;
+function parseKinds(lines) {
+  const s0 = lines.findIndex(l => /사\s*업\s*의\s*종\s*류|종\s*류\s*:/.test(l) || (T_RE.test(l) && !/소재지|상호|대표/.test(l)) || (I_RE.test(l) && !/소재지|상호|대표/.test(l)));
+  if (s0 < 0) return {};
+  const sec = [];
+  for (let j = s0; j < Math.min(lines.length, s0 + 9); j++) {
+    let l = lines[j];
+    if (j > s0 && KIND_END.test(l)) break;
+    if (j > s0 && /:/.test(l) && !T_RE.test(l) && !I_RE.test(l)) break;
+    l = l.replace(/^.*?(사\s*업\s*의\s*종\s*류|종\s*류)\s*[:.]?/, '').replace(/[|_[\]{}]/g, ' ').trim();
+    if (l) sec.push(l);
+  }
+  const types = [], items = [];
+  const clean = v => String(v || '').replace(/^[\s:.\-·,]+|[\s:.\-,]+$/g, '').replace(/\s{2,}/g, ' ').trim();
+  const lastWord = v => { const m = clean(v).match(/([가-힣][가-힣·,()]*)$/); return m && !/종류|업태|사업/.test(m[1]) ? m[1] : ''; };
+  let headerOnly = false;
+  sec.forEach(l => {
+    const tm = l.match(T_RE), im = l.match(I_RE);
+    if (tm && im && tm.index < im.index) {            // 업태 건설업 종목 창호공사업
+      const t = clean(l.slice(tm.index + tm[0].length, im.index)), it = clean(l.slice(im.index + im[0].length));
+      if (!t && !it) { headerOnly = true; return; }    // 업태 종목 (머리글만)
+      if (t) types.push(t); if (it) items.push(it);
+    } else if (im && !tm) {                          // (업태 못 읽음) ... 건설업 종목 창호공사업  /  종목 창호공사업
+      const before = l.slice(0, im.index), it = clean(l.slice(im.index + im[0].length));
+      const t = lastWord(before); if (t && types.length <= items.length) types.push(t);
+      if (it) items.push(it); else headerOnly = true;
+    } else if (tm && !im) {                          // 업태 건설업  (종목은 다음 줄)
+      const t = clean(l.slice(tm.index + tm[0].length)); if (t) types.push(t); else headerOnly = true;
+    } else if (/[가-힣]/.test(l) && l.length <= 50) {  // 이어지는 줄: 도매 및 소매업  창호
+      const p = l.split(/\s{2,}/).length === 2 ? l.split(/\s{2,}/) : l.split(/\s+/);
+      if (types.length > items.length && p.length === 1) { items.push(clean(p[0])); return; }
+      if (p.length === 1) { if (headerOnly || types.length) types.push(clean(p[0])); return; }
+      const it = p.pop(); types.push(clean(p.join(' '))); items.push(clean(it));
+    }
+  });
+  return { type: types.filter(Boolean).join(', '), item: items.filter(Boolean).join(', ') };
+}
 function parseBizCert(text) {
   const raw = String(text || '').replace(/[：;]/g, ':').replace(/\r/g, '');
   const lines = raw.split('\n').map(l => l.trim()).filter(Boolean);
@@ -468,26 +508,10 @@ function parseBizCert(text) {
     };
     if (!out.addr && (v = addrOf(new RegExp(bzLab('사업장') + '\\s*' + bzLab('소재지'))))) out.addr = v;
     if (!out.hqAddr && (v = addrOf(new RegExp(bzLab('본점') + '\\s*' + bzLab('소재지'))))) out.hqAddr = v;
-    if (!out.bizType && (v = l.match(new RegExp(bzLab('업태') + '\\s*:?\\s*(.+?)\\s+' + bzLab('종목') + '\\s*:?\\s*(.+)')))) {
-      out.bizType = v[1].trim(); out.bizItem = v[2].trim();
-      // 업태·종목이 여러 줄인 경우 (예: 건설업 창호공사업 / 도소매 창호)
-      for (let j = i + 1; j < Math.min(lines.length, i + 5); j++) {
-        const n = lines[j]; if (LABEL_RE.test(n) || /:/.test(n) || n.length > 40 || !/^[가-힣A-Za-z0-9,·\s()]+$/.test(n)) break;
-        const p = n.split(/\s{2,}/).length === 2 ? n.split(/\s{2,}/) : n.split(/\s+/);
-        if (p.length === 2) { out.bizType += ', ' + p[0]; out.bizItem += ', ' + p[1]; }
-        else if (p.length > 2 && p.length <= 6) { out.bizItem += ', ' + p.pop(); out.bizType += ', ' + p.join(' '); }
-        else break;
-      }
-    }
   });
-  if (!out.bizType) {   // '업태' 글자를 못 읽었으면 '종목' 바로 앞 낱말을 업태로
-    lines.some(l => { const m = l.match(new RegExp('([가-힣·]{2,})\\s*' + bzLab('종목') + '\\s*:?\\s*(.+)')); if (m && !/종류|업태/.test(m[1])) { out.bizType = m[1]; out.bizItem = out.bizItem || m[2].trim(); return true; } });
-  }
-  if (!out.bizType) {
-    const t = raw.match(new RegExp(bzLab('업태') + '\\s*:?\\s*([^\\n]+)')), g = raw.match(new RegExp(bzLab('종목') + '\\s*:?\\s*([^\\n]+)'));
-    if (t) out.bizType = t[1].trim().split(/\s{2,}|\s+(?=종\s*목)/)[0];
-    if (g) out.bizItem = g[1].trim().split(/\s{2,}/)[0];
-  }
+  const kd = parseKinds(lines);
+  if (kd.type) out.bizType = kd.type;
+  if (kd.item) out.bizItem = kd.item;
   const em = raw.replace(/\s*@\s*/g, '@').match(/[\w.+-]+@[\w-]+(\.[\w-]+)+/);
   if (em) out.email = em[0].toLowerCase();
   Object.keys(out).forEach(k => { out[k] = String(out[k]).replace(/[|_]+/g, ' ').replace(/\s{2,}/g, ' ').trim(); if (!out[k]) delete out[k]; });
@@ -568,8 +592,8 @@ async function handleFiles(files) {
 function openFromCert(r) {
   const k = digits(r.got.bizNo), ex = k.length === 10 && live().find(c => digits(c.bizNo) === k);
   if (ex && confirm(`이미 등록된 거래처예요: ${ex.name} (${ex.bizNo})\n\n이 거래처에 등록증과 읽은 내용을 넣을까요?\n[취소]를 누르면 새 거래처로 등록합니다.`)) {
-    openEdit(ex.id, { got: r.got, img: r.img });
-  } else openEdit(null, { got: r.got, img: r.img });
+    openEdit(ex.id, r);
+  } else openEdit(null, r);
 }
 
 /* ---------- 입력·수정 창 ---------- */
@@ -594,6 +618,7 @@ async function openEdit(id, fromCert) {
     msg = keys.length ? `✅ 등록증에서 ${keys.length}개 항목을 읽었어요 (노란 칸).${miss.length ? ' 못 읽은 칸: ' + miss.join('·') : ''}\n글자 인식이라 틀릴 수 있으니 꼭 확인해 주세요.`
       : '⚠️ 등록증에서 글자를 거의 읽지 못했어요. 사진이 흐리거나 기울었다면 다시 찍어 올리거나 직접 입력해 주세요.';
   }
+  showRaw(fromCert && fromCert.text);
   $('mTitle').textContent = base ? `거래처 수정 — ${base.name || ''}` : '새 거래처 등록';
   $('mDel').style.display = base ? '' : 'none';
   showCert(); hintCheck(msg); showNts();
@@ -608,6 +633,7 @@ function showCert() {
   if (!curImg && cur.certUrl) $('certNone').innerHTML = '이 기기에는 이미지가 없어요<br>위 드라이브 링크로 보세요';
   else $('certNone').textContent = '사업자등록증 없음';
 }
+function showRaw(t) { $('rawBox').style.display = t ? '' : 'none'; $('rawText').value = t || ''; $('rawBox').open = false; }
 function showNts() {
   $('ntsInfo').innerHTML = cur.ntsStatus ? `🏛️ 국세청 조회 (${esc(cur.ntsCheckedAt || '')}): <b class="${/계속/.test(cur.ntsStatus) ? 'nts-ok' : 'nts-bad'}">${esc(cur.ntsStatus)}</b>${cur.ntsTax ? ' · ' + esc(cur.ntsTax) : ''}` : '';
 }
@@ -669,7 +695,7 @@ async function modalCert(file) {
     const diff = keys.filter(k => fEl(k) && fEl(k).value.trim() && fEl(k).value.replace(/\s|-/g, '') !== got[k].replace(/\s|-/g, ''));
     const over = diff.length && confirm('적힌 내용과 등록증 내용이 다른 칸이 있어요.\n\n' + diff.map(k => `${LABEL[k]}: ${fEl(k).value} → ${got[k]}`).join('\n') + '\n\n등록증 내용으로 바꿀까요?');
     keys.forEach(k => { const el = fEl(k); if (el && (!el.value.trim() || (over && diff.includes(k)))) { el.value = got[k]; el.classList.add('ocr'); } });
-    curImg = r.img; curImgChanged = true; dirty = true; showCert();
+    curImg = r.img; curImgChanged = true; dirty = true; showCert(); showRaw(r.text);
     hintCheck(`✅ 등록증에서 ${keys.length}개 항목을 읽었어요. 노란 칸을 확인해 주세요.`);
   } catch (err) { console.error(err); $('fHint').textContent = '⚠️ 읽지 못했어요: ' + (err.message || err); }
 }
